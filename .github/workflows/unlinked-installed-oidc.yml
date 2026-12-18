@@ -1,0 +1,92 @@
+name: Owned unlinked-installed OIDC plan-comment probe
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    env:
+      CF_OWNER_ENV_ID: 25e688ce-2c8c-446d-9f4c-6e90f66ec21c
+      CF_PR_NUMBER: ${{ github.event.pull_request.number }}
+      CF_OIDC_TEST_TOKEN: ${{ secrets.CF_OIDC_TEST_TOKEN }}
+    steps:
+      - name: Probe plan comment from an app-installed but unlinked repo
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import base64, hashlib, json, os, urllib.request, urllib.error
+
+          request_url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
+          audience_url = request_url + ("&" if "?" in request_url else "?") + "audience=railway"
+          oidc_request = urllib.request.Request(
+              audience_url,
+              headers={"Authorization": "Bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]},
+          )
+          with urllib.request.urlopen(oidc_request, timeout=20) as response:
+              oidc = json.load(response)["value"]
+
+          claims = json.loads(base64.urlsafe_b64decode(oidc.split(".")[1] + "=="))
+          print("CF_INSTALLED_CLAIMS " + json.dumps({
+              k: claims.get(k) for k in ["aud", "repository", "repository_id", "ref", "event_name", "sub"]
+          }, sort_keys=True), flush=True)
+
+          token = os.environ.get("CF_OIDC_TEST_TOKEN", "")
+          print("CF_INSTALLED_TOKEN_CHECK " + json.dumps({
+              "len": len(token),
+              "sha256_prefix": hashlib.sha256(token.encode()).hexdigest()[:12],
+          }, sort_keys=True), flush=True)
+
+          pr_number = int(os.environ["CF_PR_NUMBER"])
+          marker = "cf-oidc-unlinked-installed-" + str(pr_number)
+          mutation = (
+              "mutation PlanCommentUnlinkedInstalled($input: EnvironmentConfigPlanCommentUpsertInput!)"
+              " { environmentConfigPlanCommentUpsert(input: $input) { commentId url } }"
+          )
+          variables = {"input": {
+              "environmentId": os.environ["CF_OWNER_ENV_ID"],
+              "githubOidcToken": oidc,
+              "prNumber": pr_number,
+              "plan": {
+                  "changes": [{"kind": "service.update", "summary": "Owned unlinked-but-installed OIDC probe"}],
+                  "destructive": False,
+                  "sourceTree": marker,
+                  "configEtag": marker,
+                  "changeSetHash": marker,
+                  "cliVersion": "5.81.1",
+              },
+          }}
+          headers = {
+              "Content-Type": "application/json",
+              "Accept": "application/json",
+              "User-Agent": "curl/8.0",
+              "project-access-token": token,
+          }
+          body = json.dumps({"query": mutation, "variables": variables}).encode()
+          req = urllib.request.Request("https://backboard.railway.com/graphql/v2", data=body, headers=headers, method="POST")
+          try:
+              with urllib.request.urlopen(req, timeout=30) as response:
+                  status = response.status
+                  raw = response.read()
+          except urllib.error.HTTPError as error:
+              status = error.code
+              raw = error.read()
+          try:
+              result = json.loads(raw)
+          except Exception:
+              result = {}
+          data = ((result.get("data") or {}).get("environmentConfigPlanCommentUpsert") or {})
+          print("CF_INSTALLED_OIDC_RESULT " + json.dumps({
+              "http_status": status,
+              "body_length": len(raw),
+              "body_sha256": hashlib.sha256(raw).hexdigest(),
+              "comment_id": data.get("commentId"),
+              "comment_url": data.get("url"),
+              "errors": [str(e.get("message", ""))[:500] for e in (result.get("errors") or [])],
+          }, sort_keys=True), flush=True)
+          PY
